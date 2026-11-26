@@ -1,0 +1,117 @@
+{
+  "phishing": {
+    "model_name": "phishing_random_forest",
+    "algorithm": "RandomForestClassifier",
+    "dataset_rows": 1200,
+    "train_rows": 900,
+    "test_rows": 300,
+    "accuracy": 0.9967,
+    "precision": 1.0,
+    "recall": 0.9933,
+    "f1_score": 0.9967,
+    "confusion_matrix": [
+      [
+        150,
+        0
+      ],
+      [
+        1,
+        149
+      ]
+    ],
+    "feature_importances": {
+      "url_special_char_count": 0.2055,
+      "suspicious_keyword_freq": 0.1694,
+      "sender_domain_mismatch": 0.1677,
+      "url_length": 0.1646,
+      "exclamation_count": 0.1177,
+      "url_count": 0.0574,
+      "has_https": 0.0507,
+      "num_subdomains": 0.0315,
+      "domain_has_digits": 0.0267,
+      "has_ip_in_url": 0.0087
+    },
+    "features": [
+      "url_length",
+      "url_special_char_count",
+      "has_https",
+      "num_subdomains",
+      "domain_has_digits",
+      "sender_domain_mismatch",
+      "suspicious_keyword_freq",
+      "has_ip_in_url",
+      "url_count",
+      "exclamation_count"
+    ]
+  },
+  "intrusion": {
+    "model_name": "intrusion_isolation_forest",
+    "algorithm": "IsolationForest",
+    "dataset_rows": 1000,
+    "train_normal_rows": 560,
+    "test_rows": 300,
+    "accuracy": 0.9467,
+    "precision": 0.7895,
+    "recall": 1.0,
+    "f1_score": 0.8824,
+    "confusion_matrix": [
+      [
+        224,
+        16
+      ],
+      [
+        0,
+        60
+      ]
+    ],
+    "features": [
+      "failed_login_freq",
+      "login_hour_deviation",
+      "ip_change_freq",
+      "device_change_freq",
+      "access_pattern_deviation",
+      "session_velocity_score"
+    ]
+  },
+  "malware": {
+    "model_name": "malware_random_forest",
+    "algorithm": "RandomForestClassifier",
+    "dataset_rows": 1000,
+    "train_rows": 750,
+    "test_rows": 250,
+    "accuracy": 0.976,
+    "precision": 1.0,
+    "recall": 0.952,
+    "f1_score": 0.9754,
+    "confusion_matrix": [
+      [
+        125,
+        0
+      ],
+      [
+        6,
+        119
+      ]
+    ],
+    "feature_importances": {
+      "suspicious_string_count": 0.4109,
+      "shannon_entropy": 0.2474,
+      "is_signed": 0.1137,
+      "is_executable_ext": 0.08,
+      "file_size_kb": 0.077,
+      "double_extension": 0.0419,
+      "is_script_ext": 0.0164,
+      "hash_known_malicious": 0.0127
+    },
+    "features": [
+      "file_size_kb",
+      "is_executable_ext",
+      "is_script_ext",
+      "shannon_entropy",
+      "is_signed",
+      "suspicious_string_count",
+      "double_extension",
+      "hash_known_malicious"
+    ]
+  }
+}
