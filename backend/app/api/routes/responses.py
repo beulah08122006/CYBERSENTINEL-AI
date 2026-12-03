@@ -5,7 +5,7 @@ from pydantic import BaseModel
 from sqlalchemy.orm import Session, joinedload
 from app.core.websocket import ws_manager
 from app.database.session import get_db
-from app.models import Incident, InvestigationLog, ResponseAction, User
+from app.models import Incident, InvestigationLog, ResponseAction, ResponseApproval, User
 from app.security.auth import get_current_user, record_audit_log, require_roles
 
 router = APIRouter(prefix="/api/responses", tags=["Incident Response"])
@@ -112,6 +112,21 @@ async def approve_response_action(
             )
         )
 
+    client_ip = request.client.host if request.client else "127.0.0.1"
+    db.add(
+        ResponseApproval(
+            response_action_id=act.id,
+            incident_id=act.incident_id,
+            reviewer_id=current_user.id,
+            reviewer_username=current_user.username,
+            reviewer_role=current_user.role.name if current_user.role else "analyst",
+            decision="approved",
+            notes=act.review_notes or "",
+            ip_address=client_ip,
+            created_at=now,
+        )
+    )
+
     db.commit()
     record_audit_log(
         db,
@@ -158,6 +173,21 @@ async def reject_response_action(
             )
         )
 
+    client_ip = request.client.host if request.client else "127.0.0.1"
+    db.add(
+        ResponseApproval(
+            response_action_id=act.id,
+            incident_id=act.incident_id,
+            reviewer_id=current_user.id,
+            reviewer_username=current_user.username,
+            reviewer_role=current_user.role.name if current_user.role else "analyst",
+            decision="rejected",
+            notes=act.review_notes or "",
+            ip_address=client_ip,
+            created_at=now,
+        )
+    )
+
     db.commit()
     record_audit_log(
         db,
@@ -180,6 +210,7 @@ async def reject_response_action(
 def request_additional_investigation(
     action_id: str,
     req: ReviewActionRequest,
+    request: Request,
     current_user: User = Depends(require_roles("admin", "analyst")),
     db: Session = Depends(get_db),
 ):
@@ -189,6 +220,20 @@ def request_additional_investigation(
     act.reviewed_by_id = current_user.id
     act.review_notes = req.notes or "Additional investigation requested"
     act.reviewed_at = now
+    client_ip = request.client.host if request.client else "127.0.0.1"
+    db.add(
+        ResponseApproval(
+            response_action_id=act.id,
+            incident_id=act.incident_id,
+            reviewer_id=current_user.id,
+            reviewer_username=current_user.username,
+            reviewer_role=current_user.role.name if current_user.role else "analyst",
+            decision="needs_investigation",
+            notes=act.review_notes or "",
+            ip_address=client_ip,
+            created_at=now,
+        )
+    )
     db.commit()
     record_audit_log(
         db,
@@ -197,6 +242,37 @@ def request_additional_investigation(
         resource_type="response_action",
         resource_id=act.action_code,
         user=current_user,
+        ip_address=client_ip,
         details={"notes": act.review_notes},
     )
     return {"action_code": act.action_code, "status": act.status}
+
+
+@router.get("/{action_id}/approvals")
+def list_action_approvals(
+    action_id: str,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    act = _find_action(db, action_id)
+    rows = (
+        db.query(ResponseApproval)
+        .filter(ResponseApproval.response_action_id == act.id)
+        .order_by(ResponseApproval.created_at.desc())
+        .all()
+    )
+    return {
+        "action_code": act.action_code,
+        "approvals": [
+            {
+                "id": r.id,
+                "reviewer_username": r.reviewer_username,
+                "reviewer_role": r.reviewer_role,
+                "decision": r.decision,
+                "notes": r.notes,
+                "ip_address": r.ip_address,
+                "created_at": r.created_at.isoformat(),
+            }
+            for r in rows
+        ],
+    }

@@ -2,6 +2,7 @@ import React, { useEffect, useState } from 'react'
 import { Background, Controls, MarkerType, MiniMap, ReactFlow } from '@xyflow/react'
 import '@xyflow/react/dist/style.css'
 import api from '../services/api'
+import { useSocSocket } from '../contexts/SocSocketContext'
 import { Panel, SeverityBadge, StatusBadge } from '../components/SocPrimitives'
 import { formatUtc } from '../utils/formatters'
 
@@ -13,6 +14,7 @@ const RISK_BORDER = {
 }
 
 export default function NetworkSecurityMapPage() {
+  const { lastEvent, pollTick } = useSocSocket()
   const [topology, setTopology] = useState({ nodes: [], edges: [] })
   const [events, setEvents] = useState([])
   const [selectedNode, setSelectedNode] = useState(null)
@@ -22,10 +24,10 @@ export default function NetworkSecurityMapPage() {
       .then(([tRes, eRes]) => {
         setTopology(tRes.data)
         setEvents(eRes.data.events || [])
-        if (tRes.data.nodes?.length) setSelectedNode(tRes.data.nodes[0])
+        if (!selectedNode && tRes.data.nodes?.length) setSelectedNode(tRes.data.nodes[0])
       })
       .catch(() => {})
-  }, [])
+  }, [lastEvent, pollTick])
 
   const rfNodes = topology.nodes.map((n) => ({
     id: n.id,

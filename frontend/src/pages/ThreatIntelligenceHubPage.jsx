@@ -4,10 +4,12 @@ import '@xyflow/react/dist/style.css'
 import { Plus, Search } from 'lucide-react'
 import api from '../services/api'
 import { useAuth } from '../contexts/AuthContext'
+import { useSocSocket } from '../contexts/SocSocketContext'
 import { Panel, SeverityBadge, SourceProvenanceBadge } from '../components/SocPrimitives'
 
 export default function ThreatIntelligenceHubPage() {
   const { canAct } = useAuth()
+  const { lastEvent, pollTick } = useSocSocket()
   const [indicators, setIndicators] = useState([])
   const [q, setQ] = useState('')
   const [typeFilter, setTypeFilter] = useState('')
@@ -34,7 +36,7 @@ export default function ThreatIntelligenceHubPage() {
 
   useEffect(() => {
     load()
-  }, [typeFilter, sourceFilter])
+  }, [typeFilter, sourceFilter, lastEvent, pollTick])
 
   const handleAdd = async (e) => {
     e.preventDefault()

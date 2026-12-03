@@ -4,6 +4,7 @@ from app.database.session import SessionLocal
 from app.models import (
     AgentExecution,
     AgentFinding,
+    AgentTask,
     ApplicationSetting,
     Asset,
     AuditLog,
@@ -11,24 +12,203 @@ from app.models import (
     ChatContext,
     ChatMessage,
     ChatSession,
+    Dataset,
+    DatasetRecordMetadata,
+    DatasetVersion,
     Incident,
     InvestigationLog,
+    ModelEvaluation,
+    ModelRegistry,
+    ModelTrainingRun,
     NetworkConnection,
     NetworkNode,
     Notification,
+    Permission,
     ResponseAction,
+    ResponseApproval,
     Role,
     SecurityEvent,
     ThreatIndicator,
+    ThreatIntelligenceSource,
     User,
 )
 from app.security.auth import hash_password
 
 
+def _seed_phase2_extensions(db: Session) -> dict[str, int]:
+    """Idempotently seed Phase 2 governance, TI provider, dataset, model, and approval tables."""
+    now = datetime.now(timezone.utc)
+    added = {"permissions": 0, "ti_sources": 0, "datasets": 0, "models": 0, "approvals": 0}
+
+    # Permissions catalog
+    if db.query(Permission).count() == 0:
+        perms = [
+            Permission(code="dashboard:read", name="Read SOC Dashboard", category="telemetry", description="View command center KPIs and trends"),
+            Permission(code="events:ingest", name="Ingest Security Events", category="telemetry", description="Submit manual, imported, or test security events"),
+            Permission(code="incidents:read", name="Read Incidents", category="investigation", description="View incidents, evidence, and timelines"),
+            Permission(code="incidents:write", name="Manage Incidents", category="investigation", description="Update incident status and add investigation notes"),
+            Permission(code="agents:execute", name="Execute AI Agents", category="agents", description="Dispatch 7-agent LangGraph investigation workflows"),
+            Permission(code="responses:approve", name="Approve Containment", category="response", description="Approve or reject human-gated containment actions"),
+            Permission(code="intel:manage", name="Manage Threat Intel", category="intelligence", description="Add IOCs, toggle blocks, and sync external providers"),
+            Permission(code="datasets:manage", name="Manage Datasets & ML", category="ml", description="Ingest datasets, inspect quality, and retrain ML models"),
+            Permission(code="admin:users", name="Manage Users & RBAC", category="admin", description="Create users and assign roles"),
+            Permission(code="admin:settings", name="Manage Settings", category="admin", description="Modify application settings and inspect evaluations"),
+        ]
+        db.add_all(perms)
+        added["permissions"] = len(perms)
+
+    # Threat Intelligence Sources (all 11 configured/available integrations)
+    if db.query(ThreatIntelligenceSource).count() == 0:
+        from app.core.config import get_settings
+        cfg = get_settings()
+        sources = [
+            ("virustotal", "VirusTotal v3", "api", bool(cfg.VIRUSTOTAL_API_KEY.strip()), "4 req/min (public) / standard quota", {"supports": ["ip", "domain", "url", "sha256"]}),
+            ("abuseipdb", "AbuseIPDB v2", "api", bool(cfg.ABUSEIPDB_API_KEY.strip()), "1000 checks/day (free tier)", {"supports": ["ip"]}),
+            ("otx", "AlienVault OTX", "api", bool(cfg.OTX_API_KEY.strip()), "Rate limited per API key", {"supports": ["ip", "domain", "url", "sha256"]}),
+            ("greynoise", "GreyNoise Community/Enterprise", "api", bool(cfg.GREYNOISE_API_KEY.strip()), "50 req/week community", {"supports": ["ip"]}),
+            ("phishtank", "PhishTank", "feed", True, "Public feed / optional API key", {"supports": ["url"]}),
+            ("openphish", "OpenPhish Community Feed", "feed", True, "12-hour feed refresh", {"supports": ["url", "domain"]}),
+            ("urlhaus", "abuse.ch URLhaus", "api", True, "No key required for public API", {"supports": ["url", "domain"]}),
+            ("malwarebazaar", "abuse.ch MalwareBazaar", "api", True, "No key required for hash lookup", {"supports": ["sha256"]}),
+            ("threatfox", "abuse.ch ThreatFox", "api", True, "No key required for IOC lookup", {"supports": ["ip", "domain", "url", "sha256"]}),
+            ("nvd", "NIST NVD CVE API v2", "cve", True, "5 req/30s without key; 50 req/30s with key", {"supports": ["cve"]}),
+            ("cisa_kev", "CISA Known Exploited Vulnerabilities", "cve", True, "Public JSON catalog", {"supports": ["cve"]}),
+        ]
+        for key, name, ptype, is_conf, rate_note, extra in sources:
+            db.add(
+                ThreatIntelligenceSource(
+                    provider_key=key,
+                    display_name=name,
+                    provider_type=ptype,
+                    is_enabled=True,
+                    is_configured=is_conf,
+                    health_status="ready" if is_conf else "unconfigured",
+                    rate_limit_note=rate_note,
+                    config_json=extra,
+                )
+            )
+        added["ti_sources"] = len(sources)
+
+    # Backfill evidence_id on seeded AgentFindings if missing
+    for idx, f in enumerate(db.query(AgentFinding).filter(AgentFinding.evidence_id.is_(None)).all(), start=1):
+        f.evidence_id = f"EVD-SEED-{idx:03d}"
+        f.confidence_category = "high" if f.confidence >= 0.85 else ("medium" if f.confidence >= 0.6 else "low")
+        f.verification_status = "verified"
+
+    # Backfill ResponseApproval for pre-seeded approved ACT-004
+    act4 = db.query(ResponseAction).filter(ResponseAction.action_code == "ACT-004").first()
+    if act4 and db.query(ResponseApproval).filter(ResponseApproval.response_action_id == act4.id).count() == 0:
+        db.add(
+            ResponseApproval(
+                response_action_id=act4.id,
+                incident_id=act4.incident_id,
+                reviewer_id=act4.reviewed_by_id,
+                reviewer_username="admin",
+                reviewer_role="admin",
+                decision="approved",
+                notes=act4.review_notes or "Approved during morning SOC standup",
+                ip_address="10.20.1.5",
+                created_at=act4.reviewed_at or now,
+            )
+        )
+        added["approvals"] = 1
+
+    # Seed baseline Dataset & Model Registry entries referencing existing CSV/Joblib files
+    if db.query(Dataset).count() == 0:
+        ds_specs = [
+            ("DS-PHISH-01", "Phishing Email & URL Feature Corpus", "phishing", "CyberSentinel Curated Baseline (UCI/PhishTank schema)", "Open Evaluation License", "phishing_dataset.csv", 1200, {"0": 600, "1": 600}, 900, 300),
+            ("DS-INTRUSION-01", "Authentication & Flow Anomaly Corpus", "intrusion", "CyberSentinel Curated Baseline (CIC-IDS/UNSW schema)", "Open Evaluation License", "intrusion_dataset.csv", 1000, {"0": 800, "1": 200}, 560, 300),
+            ("DS-MALWARE-01", "Static PE & Script Metadata Corpus", "malware", "CyberSentinel Curated Baseline (EMBER/BODMAS schema)", "Open Evaluation License", "malware_dataset.csv", 1000, {"0": 500, "1": 500}, 750, 250),
+        ]
+        for code, name, dom, src, lic, fname, rec_cnt, ldist, tr_cnt, te_cnt in ds_specs:
+            ds = Dataset(
+                dataset_code=code,
+                name=name,
+                domain=dom,
+                source_name=src,
+                license_info=lic,
+                description=f"Baseline structured feature corpus for {dom} detection.",
+                current_version="1.0.0",
+                status="ready",
+            )
+            db.add(ds)
+            db.flush()
+            ver = DatasetVersion(
+                dataset_id=ds.id,
+                version_tag="1.0.0",
+                file_path=f"app/ml/datasets/{fname}",
+                record_count=rec_cnt,
+                label_distribution_json=ldist,
+                missing_values_count=0,
+                duplicate_count=0,
+                quality_status="passed",
+                split_strategy="stratified_holdout",
+                train_count=tr_cnt,
+                test_count=te_cnt,
+                provenance_notes="Pre-upgrade baseline corpus; ready for Phase 4-5 real-schema enrichment and re-evaluation.",
+            )
+            db.add(ver)
+            db.flush()
+            db.add(
+                DatasetRecordMetadata(
+                    version_id=ver.id,
+                    schema_columns_json=[],
+                    feature_stats_json={},
+                    validation_errors_json=[],
+                    imbalance_ratio=round(max(ldist.values()) / max(1, min(ldist.values())), 2),
+                )
+            )
+        added["datasets"] = len(ds_specs)
+
+    if db.query(ModelRegistry).count() == 0:
+        dvs = {d.domain: d for d in db.query(Dataset).all()}
+        m_specs = [
+            ("phishing_rf", "Phishing Random Forest Classifier", "phishing", "RandomForestClassifier", "app/ml/models/phishing_rf.joblib"),
+            ("intrusion_if", "Intrusion Isolation Forest Detector", "intrusion", "IsolationForest", "app/ml/models/intrusion_if.joblib"),
+            ("malware_rf", "Malware Static Random Forest Classifier", "malware", "RandomForestClassifier", "app/ml/models/malware_rf.joblib"),
+        ]
+        for key, name, dom, alg, path in m_specs:
+            ds = dvs.get(dom)
+            dv = db.query(DatasetVersion).filter(DatasetVersion.dataset_id == ds.id).first() if ds else None
+            db.add(
+                ModelRegistry(
+                    model_key=key,
+                    display_name=name,
+                    domain=dom,
+                    algorithm=alg,
+                    current_version="2.0.0",
+                    artifact_path=path,
+                    dataset_version_id=dv.id if dv else None,
+                    status="active",
+                    is_production=True,
+                    last_trained_at=now,
+                )
+            )
+        added["models"] = len(m_specs)
+
+    db.commit()
+
+    # Sync real dataset stats & seed ModelTrainingRun/Evaluation from current JSON metrics if empty
+    from app.ml.services.ml_engine import ml_engine
+    from app.ml.training.train_all import persist_model_evaluation_to_db
+    from app.services.dataset_service import sync_existing_datasets_metadata
+
+    sync_existing_datasets_metadata(db)
+    if db.query(ModelTrainingRun).count() == 0:
+        key_map = {"phishing": "phishing_rf", "intrusion": "intrusion_if", "malware": "malware_rf"}
+        for dom, mkey in key_map.items():
+            metrics = ml_engine.metrics.get(dom)
+            if metrics:
+                persist_model_evaluation_to_db(db, model_key=mkey, metrics=metrics, notes="Initial baseline evaluation")
+
+    return added
+
+
 def seed_database(db: Session) -> dict[str, int]:
     """Idempotently seed CyberSentinel AI demo SOC data into MySQL."""
     if db.query(Role).count() > 0:
-        return {"status": 0, "message": 1}
+        ext = _seed_phase2_extensions(db)
+        return {"status": 0, "message": 1, **ext}
 
     now = datetime.now(timezone.utc)
 
@@ -934,7 +1114,8 @@ def seed_database(db: Session) -> dict[str, int]:
     )
 
     db.commit()
-    return {"roles": 3, "users": 3, "assets": len(assets), "events": len(events), "incidents": 4}
+    ext = _seed_phase2_extensions(db)
+    return {"roles": 3, "users": 3, "assets": len(assets), "events": len(events), "incidents": 4, **ext}
 
 
 if __name__ == "__main__":

@@ -1,6 +1,7 @@
 from collections import defaultdict
 from datetime import datetime, timedelta, timezone
 from fastapi import APIRouter, Depends
+from sqlalchemy import text
 from sqlalchemy.orm import Session
 from app.core.config import get_settings
 from app.database.session import get_db
@@ -190,13 +191,23 @@ def get_system_health(
     db: Session = Depends(get_db),
 ):
     ml_status = ml_engine.get_models_status()
-    total_assets = db.query(Asset).count()
-    healthy_assets = db.query(Asset).filter(Asset.status == "healthy").count()
+    db_ok = False
+    total_assets = 0
+    healthy_assets = 0
+    try:
+        db.execute(text("SELECT 1"))
+        db_ok = True
+        total_assets = db.query(Asset).count()
+        healthy_assets = db.query(Asset).filter(Asset.status == "healthy").count()
+    except Exception:
+        db_ok = False
+
     gemini_configured = bool((settings.GEMINI_API_KEY or "").strip())
+    engine_label = "SQLite" if settings.DATABASE_URL.startswith("sqlite") else "MySQL 8"
 
     return {
-        "database": {"status": "connected", "engine": "MySQL 8"},
-        "backend": {"status": "operational", "demo_mode": settings.DEMO_MODE},
+        "database": {"status": "connected" if db_ok else "unavailable", "engine": engine_label},
+        "backend": {"status": "operational" if db_ok else "degraded", "demo_mode": settings.DEMO_MODE},
         "ai_provider": {
             "provider": "Google Gemini",
             "configured": gemini_configured,
@@ -206,6 +217,6 @@ def get_system_health(
         "asset_health": {
             "total": total_assets,
             "healthy": healthy_assets,
-            "monitoring_or_alerting": total_assets - healthy_assets,
+            "monitoring_or_alerting": max(0, total_assets - healthy_assets),
         },
     }

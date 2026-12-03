@@ -32,7 +32,7 @@ const SEV_COLORS = {
 }
 
 export default function SecurityCommandCenterPage() {
-  const { lastEvent } = useSocSocket()
+  const { lastEvent, pollTick } = useSocSocket()
   const [stats, setStats] = useState(null)
   const [trends, setTrends] = useState(null)
   const [health, setHealth] = useState(null)
@@ -55,7 +55,7 @@ export default function SecurityCommandCenterPage() {
 
   useEffect(() => {
     loadAll()
-  }, [lastEvent])
+  }, [lastEvent, pollTick])
 
   if (loading || !stats) {
     return <div className="text-[12px] font-mono text-[#94A8C4]">Loading SOC telemetry...</div>

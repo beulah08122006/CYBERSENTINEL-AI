@@ -3,11 +3,25 @@ from typing import Any, Optional
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
+from app.core.websocket import ws_manager
 from app.database.session import get_db
-from app.models import Incident, ThreatIndicator, User
+from app.models import (
+    Incident,
+    IntelligenceSyncLog,
+    ThreatIndicator,
+    ThreatIntelligenceSource,
+    User,
+)
 from app.security.auth import get_current_user, record_audit_log, require_roles
+from app.services.threat_intel import threat_intel_hub
 
 router = APIRouter(prefix="/api/intelligence", tags=["Threat Intelligence"])
+
+
+class LookupIndicatorRequest(BaseModel):
+    indicator_value: str = Field(min_length=2, max_length=255)
+    indicator_type: str = Field(pattern="^(ip|domain|url|sha256)$")
+    query_external: bool = True
 
 
 class CreateIndicatorRequest(BaseModel):
@@ -69,7 +83,7 @@ def list_indicators(
 
 
 @router.post("/indicators")
-def create_indicator(
+async def create_indicator(
     req: CreateIndicatorRequest,
     current_user: User = Depends(require_roles("admin", "analyst")),
     db: Session = Depends(get_db),
@@ -107,11 +121,15 @@ def create_indicator(
         user=current_user,
         details={"value": ind.indicator_value, "source_type": ind.source_type},
     )
+    await ws_manager.broadcast(
+        "indicator_updated",
+        {"id": ind.id, "indicator_value": ind.indicator_value, "action": "created"},
+    )
     return {"id": ind.id, "indicator_value": ind.indicator_value, "status": "created"}
 
 
 @router.post("/indicators/{indicator_id}/toggle-block")
-def toggle_indicator_block(
+async def toggle_indicator_block(
     indicator_id: int,
     current_user: User = Depends(require_roles("admin", "analyst")),
     db: Session = Depends(get_db),
@@ -130,4 +148,128 @@ def toggle_indicator_block(
         user=current_user,
         details={"is_blocked": ind.is_blocked},
     )
+    await ws_manager.broadcast(
+        "indicator_updated",
+        {"id": ind.id, "indicator_value": ind.indicator_value, "is_blocked": ind.is_blocked},
+    )
     return {"id": ind.id, "is_blocked": ind.is_blocked}
+
+
+@router.get("/providers")
+def list_threat_intel_providers(
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    sources = db.query(ThreatIntelligenceSource).order_by(ThreatIntelligenceSource.id.asc()).all()
+    logs = (
+        db.query(IntelligenceSyncLog)
+        .order_by(IntelligenceSyncLog.synced_at.desc())
+        .limit(30)
+        .all()
+    )
+    src_by_id = {s.id: s.provider_key for s in sources}
+    return {
+        "providers": [
+            {
+                "id": s.id,
+                "provider_key": s.provider_key,
+                "display_name": s.display_name,
+                "provider_type": s.provider_type,
+                "is_enabled": s.is_enabled,
+                "is_configured": s.is_configured,
+                "health_status": s.health_status,
+                "last_sync_at": s.last_sync_at.isoformat() if s.last_sync_at else None,
+                "last_error": s.last_error,
+                "requests_today": s.requests_today,
+                "rate_limit_note": s.rate_limit_note,
+                "config": s.config_json,
+            }
+            for s in sources
+        ],
+        "sync_logs": [
+            {
+                "id": lg.id,
+                "provider_key": src_by_id.get(lg.source_id, "unknown"),
+                "sync_type": lg.sync_type,
+                "status": lg.status,
+                "records_fetched": lg.records_fetched,
+                "records_upserted": lg.records_upserted,
+                "duration_ms": lg.duration_ms,
+                "error_message": lg.error_message,
+                "synced_at": lg.synced_at.isoformat(),
+            }
+            for lg in logs
+        ],
+    }
+
+
+@router.post("/providers/{provider_key}/toggle")
+def toggle_provider_enabled(
+    provider_key: str,
+    current_user: User = Depends(require_roles("admin")),
+    db: Session = Depends(get_db),
+):
+    src = (
+        db.query(ThreatIntelligenceSource)
+        .filter(ThreatIntelligenceSource.provider_key == provider_key)
+        .first()
+    )
+    if not src:
+        raise HTTPException(status_code=404, detail="Provider not found")
+    src.is_enabled = not src.is_enabled
+    db.commit()
+    record_audit_log(
+        db,
+        category="config",
+        action="ti_provider_toggled",
+        resource_type="threat_intelligence_source",
+        resource_id=provider_key,
+        user=current_user,
+        details={"is_enabled": src.is_enabled},
+    )
+    return {"provider_key": src.provider_key, "is_enabled": src.is_enabled}
+
+
+@router.post("/providers/{provider_key}/sync")
+def sync_provider(
+    provider_key: str,
+    current_user: User = Depends(require_roles("admin", "analyst")),
+    db: Session = Depends(get_db),
+):
+    res = threat_intel_hub.sync_provider_feed(db, provider_key)
+    if res.get("status") == "not_found":
+        raise HTTPException(status_code=404, detail="Provider not found")
+    record_audit_log(
+        db,
+        category="investigation",
+        action="ti_provider_synced",
+        resource_type="threat_intelligence_source",
+        resource_id=provider_key,
+        user=current_user,
+        details=res,
+    )
+    return res
+
+
+@router.post("/lookup")
+def lookup_indicator_multi_provider(
+    req: LookupIndicatorRequest,
+    current_user: User = Depends(require_roles("admin", "analyst")),
+    db: Session = Depends(get_db),
+):
+    res = threat_intel_hub.lookup_indicator(
+        db,
+        ioc_type=req.indicator_type,
+        value=req.indicator_value,
+        query_external=req.query_external,
+    )
+    record_audit_log(
+        db,
+        category="investigation",
+        action="ti_indicator_lookup",
+        resource_type="threat_indicator",
+        resource_id=req.indicator_value[:64],
+        user=current_user,
+        details={"verdict": res["verdict"], "confidence_category": res["confidence_category"]},
+    )
+    return res

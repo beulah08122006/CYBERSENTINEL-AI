@@ -1,6 +1,6 @@
 import uuid
 from typing import Optional
-from fastapi import APIRouter, Depends, File, Form, Request, UploadFile
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Request, UploadFile
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 from app.core.websocket import ws_manager
@@ -8,6 +8,7 @@ from app.database.session import get_db
 from app.ml.services.ml_engine import ml_engine
 from app.models import Asset, SecurityEvent, User
 from app.security.auth import get_current_user, record_audit_log, require_roles
+from app.services.event_service import compute_event_hash
 from app.workflows.orchestrator import run_multi_agent_workflow
 
 router = APIRouter(tags=["Detection Labs"])
@@ -56,6 +57,15 @@ async def analyze_phishing(
     sev = "critical" if prob >= 0.85 else ("high" if prob >= 0.6 else ("medium" if prob >= 0.4 else "low"))
     asset = db.query(Asset).filter(Asset.asset_code == "AST-GW-01").first()
 
+    raw_payload = {
+        "sender": req.sender,
+        "reply_to": req.reply_to or req.sender,
+        "recipient": req.recipient,
+        "subject": req.subject,
+        "email_body": req.body,
+        "source_ip": req.source_ip,
+        "urls": ml_pred.get("extracted_urls", []),
+    }
     ev = SecurityEvent(
         event_code=f"EVT-{uuid.uuid4().hex[:8].upper()}",
         event_type="phishing",
@@ -65,21 +75,23 @@ async def analyze_phishing(
         asset_id=asset.id if asset else None,
         severity=sev,
         title=f"Phishing Analysis: {req.subject[:120]}",
-        raw_payload_json={
-            "sender": req.sender,
-            "reply_to": req.reply_to or req.sender,
-            "recipient": req.recipient,
-            "subject": req.subject,
-            "email_body": req.body,
-            "source_ip": req.source_ip,
-            "urls": ml_pred.get("extracted_urls", []),
-        },
+        raw_payload_json=raw_payload,
         ml_prediction_json=ml_pred,
+        source_origin="real",
+        event_hash=compute_event_hash(
+            event_type="phishing",
+            source_ip=req.source_ip,
+            destination_ip=asset.ip_address if asset else "10.10.1.10",
+            user_identifier=req.recipient,
+            title=f"Phishing Analysis: {req.subject[:120]}",
+            raw_payload=raw_payload,
+        ),
         status="escalated" if prob >= 0.5 else "resolved",
     )
     db.add(ev)
     db.commit()
     db.refresh(ev)
+    ml_engine.record_prediction(db, model_key="phishing_rf", prediction_result=ml_pred, security_event_id=ev.id)
 
     workflow = None
     if req.run_agents and prob >= 0.45:
@@ -138,6 +150,7 @@ async def analyze_login_event(
     sev = "critical" if score >= 0.85 else ("high" if score >= 0.6 else ("medium" if score >= 0.45 else "low"))
     asset = db.query(Asset).filter(Asset.asset_code == "AST-SRV-01").first()
 
+    raw_payload = req.model_dump()
     ev = SecurityEvent(
         event_code=f"EVT-{uuid.uuid4().hex[:8].upper()}",
         event_type="intrusion",
@@ -147,13 +160,23 @@ async def analyze_login_event(
         asset_id=asset.id if asset else None,
         severity=sev,
         title=f"Login Anomaly Check: {req.user_identifier} from {req.source_ip}",
-        raw_payload_json=req.model_dump(),
+        raw_payload_json=raw_payload,
         ml_prediction_json=ml_pred,
+        source_origin="real",
+        event_hash=compute_event_hash(
+            event_type="intrusion",
+            source_ip=req.source_ip,
+            destination_ip=asset.ip_address if asset else "10.20.4.15",
+            user_identifier=req.user_identifier,
+            title=f"Login Anomaly Check: {req.user_identifier} from {req.source_ip}",
+            raw_payload=raw_payload,
+        ),
         status="escalated" if ml_pred["prediction"] == "anomalous" else "resolved",
     )
     db.add(ev)
     db.commit()
     db.refresh(ev)
+    ml_engine.record_prediction(db, model_key="intrusion_if", prediction_result=ml_pred, security_event_id=ev.id)
 
     workflow = None
     if req.run_agents and ml_pred["prediction"] == "anomalous":
@@ -243,7 +266,12 @@ async def analyze_malware_static(
     raw_bytes: bytes | None = None
     target_name = filename or "sample_artifact.bin"
     if file is not None:
-        raw_bytes = await file.read(2 * 1024 * 1024)  # Cap safe read at 2MB
+        max_bytes = 2 * 1024 * 1024
+        raw_bytes = await file.read(max_bytes + 1)
+        if len(raw_bytes) > max_bytes:
+            raise HTTPException(status_code=413, detail="Uploaded artifact exceeds 2 MB static inspection limit")
+        if len(raw_bytes) == 0:
+            raise HTTPException(status_code=400, detail="Uploaded artifact file is empty")
         target_name = file.filename or target_name
 
     ml_pred = ml_engine.predict_malware_static(
@@ -259,6 +287,12 @@ async def analyze_malware_static(
     sev = "critical" if prob >= 0.85 else ("high" if prob >= 0.6 else ("medium" if prob >= 0.4 else "low"))
     asset = db.query(Asset).filter(Asset.asset_code == "AST-EP-219").first()
 
+    raw_payload = {
+        "filename": target_name,
+        "sha256": ml_pred["sha256"],
+        "extension": ml_pred["extension"],
+        "feature_values": ml_pred["feature_values"],
+    }
     ev = SecurityEvent(
         event_code=f"EVT-{uuid.uuid4().hex[:8].upper()}",
         event_type="malware",
@@ -268,18 +302,23 @@ async def analyze_malware_static(
         asset_id=asset.id if asset else None,
         severity=sev,
         title=f"Static Malware Analysis: {target_name}",
-        raw_payload_json={
-            "filename": target_name,
-            "sha256": ml_pred["sha256"],
-            "extension": ml_pred["extension"],
-            "feature_values": ml_pred["feature_values"],
-        },
+        raw_payload_json=raw_payload,
         ml_prediction_json=ml_pred,
+        source_origin="real",
+        event_hash=compute_event_hash(
+            event_type="malware",
+            source_ip=asset.ip_address if asset else "10.50.12.219",
+            destination_ip="10.50.12.1",
+            user_identifier=current_user.username,
+            title=f"Static Malware Analysis: {target_name}",
+            raw_payload=raw_payload,
+        ),
         status="escalated" if ml_pred["prediction"] == "suspicious" else "resolved",
     )
     db.add(ev)
     db.commit()
     db.refresh(ev)
+    ml_engine.record_prediction(db, model_key="malware_rf", prediction_result=ml_pred, security_event_id=ev.id)
 
     workflow = None
     if run_agents and ml_pred["prediction"] == "suspicious":

@@ -3,12 +3,14 @@ import { useSearchParams } from 'react-router-dom'
 import { FileDown, Play, Plus } from 'lucide-react'
 import api from '../services/api'
 import { useAuth } from '../contexts/AuthContext'
+import { useSocSocket } from '../contexts/SocSocketContext'
 import SecurityAssistantConsole from '../chatbot/SecurityAssistantConsole'
 import { Panel, SeverityBadge, StatusBadge } from '../components/SocPrimitives'
 import { formatUtc } from '../utils/formatters'
 
 export default function InvestigationWorkspacePage() {
   const { canAct } = useAuth()
+  const { lastEvent, pollTick } = useSocSocket()
   const [searchParams] = useSearchParams()
   const [investigations, setInvestigations] = useState([])
   const [selectedCode, setSelectedCode] = useState(searchParams.get('incident') || 'INC-001')
@@ -37,7 +39,8 @@ export default function InvestigationWorkspacePage() {
 
   useEffect(() => {
     loadList()
-  }, [])
+    if (selectedCode) loadDetail(selectedCode)
+  }, [lastEvent, pollTick])
 
   useEffect(() => {
     const paramInc = searchParams.get('incident')

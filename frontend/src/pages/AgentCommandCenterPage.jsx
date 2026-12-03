@@ -9,6 +9,7 @@ import '@xyflow/react/dist/style.css'
 import { Play } from 'lucide-react'
 import api from '../services/api'
 import { useAuth } from '../contexts/AuthContext'
+import { useSocSocket } from '../contexts/SocSocketContext'
 import { Panel, SeverityBadge, StatusBadge } from '../components/SocPrimitives'
 import { formatUtc } from '../utils/formatters'
 
@@ -24,6 +25,7 @@ const DAG_POSITIONS = {
 
 export default function AgentCommandCenterPage() {
   const { canAct } = useAuth()
+  const { lastEvent, pollTick } = useSocSocket()
   const [agents, setAgents] = useState([])
   const [selected, setSelected] = useState(null)
   const [triggerType, setTriggerType] = useState('phishing')
@@ -44,7 +46,7 @@ export default function AgentCommandCenterPage() {
 
   useEffect(() => {
     loadAgents()
-  }, [])
+  }, [lastEvent, pollTick])
 
   const handleRunOrchestrator = async () => {
     setRunning(true)

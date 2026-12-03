@@ -2,11 +2,13 @@ import React, { useEffect, useState } from 'react'
 import { CheckCircle2, Search, ShieldCheck, XCircle } from 'lucide-react'
 import api from '../services/api'
 import { useAuth } from '../contexts/AuthContext'
+import { useSocSocket } from '../contexts/SocSocketContext'
 import { Panel, SeverityBadge, StatusBadge } from '../components/SocPrimitives'
 import { formatUtc } from '../utils/formatters'
 
 export default function IncidentResponseCenterPage() {
   const { canAct } = useAuth()
+  const { lastEvent, pollTick } = useSocSocket()
   const [responses, setResponses] = useState([])
   const [incidents, setIncidents] = useState([])
   const [selected, setSelected] = useState(null)
@@ -30,7 +32,7 @@ export default function IncidentResponseCenterPage() {
 
   useEffect(() => {
     loadAll()
-  }, [statusFilter])
+  }, [statusFilter, lastEvent, pollTick])
 
   const decideAction = async (actionCode, decision) => {
     await api.post(`/api/responses/${actionCode}/${decision}`, { notes })

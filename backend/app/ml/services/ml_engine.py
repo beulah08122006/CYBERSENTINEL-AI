@@ -2,11 +2,13 @@ import hashlib
 import json
 import math
 import re
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Optional
 import joblib
 import numpy as np
 import pandas as pd
+from sqlalchemy.orm import Session
 from app.core.config import get_settings
 
 SUSPICIOUS_KEYWORDS = [
@@ -64,6 +66,7 @@ class MLEngine:
         self.phishing_model = None
         self.intrusion_model = None
         self.intrusion_scaler = None
+        self.intrusion_sup_model = None
         self.malware_model = None
         self.metrics: dict[str, Any] = {}
         self.load_models()
@@ -72,6 +75,7 @@ class MLEngine:
         self.phishing_model = self._safe_load("phishing_rf.joblib")
         self.intrusion_model = self._safe_load("intrusion_if.joblib")
         self.intrusion_scaler = self._safe_load("intrusion_scaler.joblib")
+        self.intrusion_sup_model = self._safe_load("intrusion_sup_rf.joblib")
         self.malware_model = self._safe_load("malware_rf.joblib")
         self.metrics = {
             "phishing": self._safe_json("phishing_metrics.json"),
@@ -362,6 +366,127 @@ class MLEngine:
             "feature_importance": {},
             "indicators": indicators,
             "matched_strings": matched_strings,
+        }
+
+    @staticmethod
+    def calibrate_confidence_category(probability: float, source: str) -> str:
+        if source != "ml_model":
+            return "low"
+        dist = abs(float(probability) - 0.5)
+        if dist >= 0.32:
+            return "high"
+        if dist >= 0.15:
+            return "medium"
+        return "low"
+
+    def record_prediction(
+        self,
+        db: Session,
+        *,
+        model_key: str,
+        prediction_result: dict[str, Any],
+        security_event_id: Optional[int] = None,
+    ) -> None:
+        from app.models import ModelPrediction, ModelRegistry
+
+        reg = db.query(ModelRegistry).filter(ModelRegistry.model_key == model_key).first()
+        prob = float(prediction_result.get("probability", prediction_result.get("anomaly_score", 0.5)))
+        source = str(prediction_result.get("prediction_source", "ml_model"))
+        db.add(
+            ModelPrediction(
+                model_id=reg.id if reg else None,
+                model_key=model_key,
+                security_event_id=security_event_id,
+                prediction_label=str(prediction_result.get("prediction", "unknown")),
+                probability=prob,
+                confidence_category=self.calibrate_confidence_category(prob, source),
+                prediction_source=source,
+                feature_values_json=prediction_result.get("feature_values", {}),
+                explanation_json={
+                    "indicators": prediction_result.get("indicators", prediction_result.get("keyword_hits", [])),
+                    "feature_importance": prediction_result.get("feature_importance", {}),
+                },
+            )
+        )
+        db.commit()
+
+    def check_model_drift(self, db: Session, model_key: str) -> dict[str, Any]:
+        from app.models import DatasetRecordMetadata, ModelDriftEvent, ModelPrediction, ModelRegistry
+
+        reg = db.query(ModelRegistry).filter(ModelRegistry.model_key == model_key).first()
+        if not reg:
+            return {"model_key": model_key, "status": "not_registered", "requires_retraining": False}
+
+        now = datetime.now(timezone.utc)
+        last_trained = reg.last_trained_at
+        if last_trained and last_trained.tzinfo is None:
+            last_trained = last_trained.replace(tzinfo=timezone.utc)
+        age_days = (now - last_trained).days if last_trained else 999
+
+        preds = (
+            db.query(ModelPrediction)
+            .filter(ModelPrediction.model_key == model_key)
+            .order_by(ModelPrediction.created_at.desc())
+            .limit(50)
+            .all()
+        )
+        low_conf_ratio = (
+            round(sum(1 for p in preds if p.confidence_category == "low") / len(preds), 3)
+            if preds
+            else 0.0
+        )
+
+        # Feature z-score shift vs DatasetRecordMetadata if available
+        max_z = 0.0
+        shifted_feature = None
+        if reg.dataset_version_id and preds:
+            meta = (
+                db.query(DatasetRecordMetadata)
+                .filter(DatasetRecordMetadata.version_id == reg.dataset_version_id)
+                .first()
+            )
+            if meta and meta.feature_stats_json:
+                for feat, stats in meta.feature_stats_json.items():
+                    vals = [p.feature_values_json.get(feat) for p in preds if isinstance(p.feature_values_json, dict) and feat in p.feature_values_json]
+                    if vals and stats.get("std", 0) > 0:
+                        z = abs(float(np.mean(vals)) - float(stats["mean"])) / float(stats["std"])
+                        if z > max_z:
+                            max_z = round(float(z), 3)
+                            shifted_feature = feat
+
+        requires_retraining = age_days > 30 or low_conf_ratio > 0.45 or max_z > 2.5
+        drift_score = round(min(1.0, max(max_z / 4.0, low_conf_ratio, 0.7 if age_days > 30 else 0.0)), 3)
+
+        if requires_retraining:
+            reg.status = "needs_retraining"
+            db.add(
+                ModelDriftEvent(
+                    model_id=reg.id,
+                    drift_type="feature_shift" if max_z > 2.5 else ("confidence_drop" if low_conf_ratio > 0.45 else "staleness"),
+                    severity="high" if drift_score >= 0.7 else "medium",
+                    drift_score=drift_score,
+                    details_json={
+                        "age_days": age_days,
+                        "sample_predictions": len(preds),
+                        "low_conf_ratio": low_conf_ratio,
+                        "max_feature_z_score": max_z,
+                        "shifted_feature": shifted_feature,
+                    },
+                    requires_retraining=True,
+                )
+            )
+            db.commit()
+
+        return {
+            "model_key": model_key,
+            "age_days": age_days,
+            "sample_predictions": len(preds),
+            "low_conf_ratio": low_conf_ratio,
+            "max_feature_z_score": max_z,
+            "shifted_feature": shifted_feature,
+            "drift_score": drift_score,
+            "requires_retraining": requires_retraining,
+            "status": reg.status,
         }
 
 

@@ -5,21 +5,24 @@ from fastapi import WebSocket
 
 
 class SOCConnectionManager:
-    """Manages active WebSocket clients for live SOC telemetry broadcasts."""
+    """Manages authenticated WebSocket clients for live SOC telemetry broadcasts."""
 
     def __init__(self) -> None:
-        self.active_connections: List[WebSocket] = []
+        self.active_connections: Dict[WebSocket, Dict[str, Any]] = {}
         self._lock = asyncio.Lock()
 
-    async def connect(self, websocket: WebSocket) -> None:
+    async def connect(self, websocket: WebSocket, *, username: str, role: str) -> None:
         await websocket.accept()
         async with self._lock:
-            self.active_connections.append(websocket)
+            self.active_connections[websocket] = {
+                "username": username,
+                "role": role,
+                "connected_at": datetime.now(timezone.utc).isoformat(),
+            }
 
     async def disconnect(self, websocket: WebSocket) -> None:
         async with self._lock:
-            if websocket in self.active_connections:
-                self.active_connections.remove(websocket)
+            self.active_connections.pop(websocket, None)
 
     async def broadcast(self, event_type: str, payload: Dict[str, Any]) -> None:
         message = {
@@ -28,7 +31,7 @@ class SOCConnectionManager:
             "payload": payload,
         }
         async with self._lock:
-            targets = list(self.active_connections)
+            targets = list(self.active_connections.keys())
 
         stale: List[WebSocket] = []
         for ws in targets:
@@ -40,8 +43,7 @@ class SOCConnectionManager:
         if stale:
             async with self._lock:
                 for ws in stale:
-                    if ws in self.active_connections:
-                        self.active_connections.remove(ws)
+                    self.active_connections.pop(ws, None)
 
 
 ws_manager = SOCConnectionManager()

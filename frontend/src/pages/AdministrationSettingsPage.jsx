@@ -9,6 +9,8 @@ export default function AdministrationSettingsPage() {
   const [health, setHealth] = useState(null)
   const [settingsList, setSettingsList] = useState([])
   const [users, setUsers] = useState([])
+  const [evalReport, setEvalReport] = useState(null)
+  const [runningEval, setRunningEval] = useState(false)
   const [newUser, setNewUser] = useState({
     username: '',
     email: '',
@@ -28,6 +30,18 @@ export default function AdministrationSettingsPage() {
     if (isAdmin) {
       const uRes = await api.get('/api/admin/users')
       setUsers(uRes.data.users || [])
+    }
+    api.get('/api/admin/evaluations').then((r) => setEvalReport(r.data)).catch(() => {})
+  }
+
+  const handleRunEvaluation = async () => {
+    setRunningEval(true)
+    try {
+      const res = await api.post('/api/admin/evaluations/run')
+      setEvalReport(res.data)
+      setMsg(`Evaluation complete: Intent=${Math.round(res.data.intent_accuracy * 100)}%, Hallucination=${Math.round(res.data.hallucination_rate * 100)}%`)
+    } finally {
+      setRunningEval(false)
     }
   }
 
@@ -176,6 +190,42 @@ export default function AdministrationSettingsPage() {
           </Panel>
         </div>
       )}
+      <Panel
+        title="Chatbot & Platform Accuracy Evaluation Benchmark (20 Labeled Cases)"
+        right={
+          <button
+            onClick={handleRunEvaluation}
+            disabled={runningEval}
+            className="px-2.5 py-1 bg-[#2563EB] hover:bg-[#1D4ED8] disabled:opacity-50 text-white text-[10px] font-mono uppercase rounded-[2px]"
+          >
+            {runningEval ? 'Evaluating...' : 'Run 20-Case Evaluation'}
+          </button>
+        }
+      >
+        {evalReport?.available ? (
+          <div className="grid grid-cols-2 md:grid-cols-5 gap-2 text-[11px] font-mono">
+            <div className="p-2 bg-[#09111E] border border-[#1B2D47]">
+              Intent Accuracy: <span className="text-[#10B981] font-bold">{(evalReport.intent_accuracy * 100).toFixed(1)}%</span>
+            </div>
+            <div className="p-2 bg-[#09111E] border border-[#1B2D47]">
+              Tool Selection: <span className="text-[#22D3EE] font-bold">{(evalReport.tool_selection_accuracy * 100).toFixed(1)}%</span>
+            </div>
+            <div className="p-2 bg-[#09111E] border border-[#1B2D47]">
+              Factuality Rate: <span className="text-[#10B981] font-bold">{(evalReport.factuality_rate * 100).toFixed(1)}%</span>
+            </div>
+            <div className="p-2 bg-[#09111E] border border-[#1B2D47]">
+              Evidence Attribution: <span className="text-[#22D3EE] font-bold">{(evalReport.evidence_attribution_accuracy * 100).toFixed(1)}%</span>
+            </div>
+            <div className="p-2 bg-[#09111E] border border-[#1B2D47]">
+              Hallucination Rate: <span className={evalReport.hallucination_rate === 0 ? 'text-[#10B981]' : 'text-[#EF4444]'}>{(evalReport.hallucination_rate * 100).toFixed(1)}%</span>
+            </div>
+          </div>
+        ) : (
+          <div className="text-[11px] font-mono text-[#94A8C4]">
+            Click &ldquo;Run 20-Case Evaluation&rdquo; to benchmark intent routing, tool calling, factuality, and zero-hallucination safety.
+          </div>
+        )}
+      </Panel>
     </div>
   )
 }

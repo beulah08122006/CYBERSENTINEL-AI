@@ -3,6 +3,7 @@ from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 from app.chatbot.assistant_service import create_chat_session, process_chat_message
+from app.chatbot.llm_provider import llm_client
 from app.database.session import get_db
 from app.models import ChatAgentCall, ChatMessage, ChatSession, Incident, User
 from app.security.auth import get_current_user
@@ -255,3 +256,27 @@ def delete_session(
     db.delete(sess)
     db.commit()
     return {"status": "deleted", "session_id": session_id}
+
+
+@router.delete("/sessions/{session_id}/messages")
+def clear_session_messages(
+    session_id: int,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    sess = (
+        db.query(ChatSession)
+        .filter(ChatSession.id == session_id, ChatSession.user_id == current_user.id)
+        .first()
+    )
+    if not sess:
+        raise HTTPException(status_code=404, detail="Chat session not found")
+    db.query(ChatAgentCall).filter(ChatAgentCall.session_id == sess.id).delete()
+    db.query(ChatMessage).filter(ChatMessage.session_id == sess.id).delete()
+    db.commit()
+    return {"status": "cleared", "session_id": session_id}
+
+
+@router.get("/provider-status")
+def get_chatbot_provider_status(current_user: User = Depends(get_current_user)):
+    return llm_client.get_status()

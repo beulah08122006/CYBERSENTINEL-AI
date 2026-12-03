@@ -4,7 +4,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 from app.core.websocket import ws_manager
 from app.database.session import get_db
-from app.models import AgentExecution, AgentFinding, Incident, User
+from app.models import AgentExecution, AgentFinding, AgentTask, Incident, User
 from app.security.auth import get_current_user, require_roles
 from app.workflows.orchestrator import run_multi_agent_workflow
 
@@ -107,9 +107,13 @@ def list_agents(
                 "findings": [
                     {
                         "id": f.id,
+                        "evidence_id": f.evidence_id,
                         "title": f.title,
                         "severity": f.severity,
                         "confidence": f.confidence,
+                        "confidence_category": f.confidence_category,
+                        "verification_status": f.verification_status,
+                        "source_attribution": f.source_attribution,
                         "summary": f.summary,
                         "created_at": f.created_at.isoformat(),
                     }
@@ -144,6 +148,12 @@ def get_agent_activity(
         .limit(min(limit, 100))
         .all()
     )
+    tasks = (
+        db.query(AgentTask)
+        .order_by(AgentTask.created_at.desc())
+        .limit(40)
+        .all()
+    )
     return {
         "executions": [
             {
@@ -161,7 +171,20 @@ def get_agent_activity(
                 "started_at": r.started_at.isoformat(),
             }
             for r in rows
-        ]
+        ],
+        "planned_tasks": [
+            {
+                "task_code": t.task_code,
+                "workflow_run_id": t.workflow_run_id,
+                "agent_name": t.agent_name,
+                "task_type": t.task_type,
+                "priority": t.priority,
+                "status": t.status,
+                "depends_on": t.depends_on_json,
+                "created_at": t.created_at.isoformat(),
+            }
+            for t in tasks
+        ],
     }
 
 
@@ -185,6 +208,7 @@ async def execute_agent_workflow(
         payload=payload,
         incident=incident,
         create_incident_if_missing=(incident is None),
+        actor_user_id=current_user.id,
     )
     await ws_manager.broadcast(
         "agent_workflow_completed",

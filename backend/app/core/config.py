@@ -33,6 +33,23 @@ class Settings(BaseSettings):
 
     GEMINI_API_KEY: str = ""
     GEMINI_MODEL: str = "gemini-2.0-flash"
+    LLM_PROVIDER: str = "gemini"
+    LLM_TIMEOUT_SECONDS: int = 20
+    LLM_MAX_RETRIES: int = 2
+
+    # External Threat Intelligence Provider API Keys (optional, backend-only)
+    VIRUSTOTAL_API_KEY: str = ""
+    ABUSEIPDB_API_KEY: str = ""
+    OTX_API_KEY: str = ""
+    GREYNOISE_API_KEY: str = ""
+    PHISHTANK_API_KEY: str = ""
+    NVD_API_KEY: str = ""
+    TI_REQUEST_TIMEOUT_SECONDS: int = 10
+    TI_CACHE_TTL_SECONDS: int = 1800
+
+    # Event & Voice Retention
+    VOICE_METADATA_RETENTION_DAYS: int = 30
+    INVESTIGATION_MEMORY_RETENTION_DAYS: int = 90
 
     RATE_LIMIT_DEFAULT: str = "120/minute"
     RATE_LIMIT_AUTH: str = "20/minute"

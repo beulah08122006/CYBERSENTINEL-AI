@@ -1,4 +1,4 @@
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import uuid
 from typing import Any, Optional
 from langgraph.graph import END, START, StateGraph
@@ -13,17 +13,23 @@ from app.agents.specialists import (
     make_threat_intel_node,
     phishing_agent_node,
     response_agent_node,
+    self_verification_node,
 )
+from app.core.config import get_settings
 from app.models import (
     AgentExecution,
     AgentFinding,
+    AgentTask,
     AuditLog,
     Incident,
     InvestigationLog,
+    InvestigationMemory,
     Notification,
     ResponseAction,
     ThreatIndicator,
 )
+
+settings = get_settings()
 
 
 def _route_after_detection(state: CyberSentinelState) -> list[str]:
@@ -31,8 +37,22 @@ def _route_after_detection(state: CyberSentinelState) -> list[str]:
     return targets
 
 
+def _route_after_verification(state: CyberSentinelState) -> str:
+    ver = state.get("verification_output") or {}
+    if ver.get("needs_followup") and not state.get("followup_done", False):
+        return "threat_intel_agent"
+    return "risk_assessment_agent"
+
+
+def _route_after_risk(state: CyberSentinelState) -> str:
+    risk = state.get("risk_output") or {}
+    if risk.get("severity") == "low" and risk.get("confidence_category") == "insufficient_evidence":
+        return "central_orchestrator_finalize"
+    return "response_agent"
+
+
 def build_cybersentinel_graph(db: Session):
-    """Compile a LangGraph StateGraph coordinating all 7 specialized SOC agents."""
+    """Compile the LangGraph StateGraph coordinating all 7 specialized SOC agents with planning & self-verification."""
     graph = StateGraph(CyberSentinelState)
 
     graph.add_node("central_orchestrator_entry", central_orchestrator_entry)
@@ -40,6 +60,7 @@ def build_cybersentinel_graph(db: Session):
     graph.add_node("phishing_agent", phishing_agent_node)
     graph.add_node("threat_intel_agent", make_threat_intel_node(db))
     graph.add_node("investigation_agent", make_investigation_node(db))
+    graph.add_node("self_verification", self_verification_node)
     graph.add_node("risk_assessment_agent", make_risk_assessment_node(db))
     graph.add_node("response_agent", response_agent_node)
     graph.add_node("central_orchestrator_finalize", central_orchestrator_finalize)
@@ -47,7 +68,6 @@ def build_cybersentinel_graph(db: Session):
     graph.add_edge(START, "central_orchestrator_entry")
     graph.add_edge("central_orchestrator_entry", "detection_agent")
 
-    # Conditional + parallel fan-out when phishing analysis is required alongside threat intelligence
     graph.add_conditional_edges(
         "detection_agent",
         _route_after_detection,
@@ -59,8 +79,26 @@ def build_cybersentinel_graph(db: Session):
 
     graph.add_edge("phishing_agent", "investigation_agent")
     graph.add_edge("threat_intel_agent", "investigation_agent")
-    graph.add_edge("investigation_agent", "risk_assessment_agent")
-    graph.add_edge("risk_assessment_agent", "response_agent")
+    graph.add_edge("investigation_agent", "self_verification")
+
+    graph.add_conditional_edges(
+        "self_verification",
+        _route_after_verification,
+        {
+            "threat_intel_agent": "threat_intel_agent",
+            "risk_assessment_agent": "risk_assessment_agent",
+        },
+    )
+
+    graph.add_conditional_edges(
+        "risk_assessment_agent",
+        _route_after_risk,
+        {
+            "response_agent": "response_agent",
+            "central_orchestrator_finalize": "central_orchestrator_finalize",
+        },
+    )
+
     graph.add_edge("response_agent", "central_orchestrator_finalize")
     graph.add_edge("central_orchestrator_finalize", END)
 
@@ -77,8 +115,9 @@ def run_multi_agent_workflow(
     incident: Optional[Incident] = None,
     asset_id: Optional[int] = None,
     create_incident_if_missing: bool = True,
+    actor_user_id: Optional[int] = None,
 ) -> dict[str, Any]:
-    """Execute the 7-agent LangGraph workflow and persist all traces, findings, IOCs, and human-gated actions."""
+    """Execute the 7-agent LangGraph workflow and persist plans, tasks, traces, findings, memory, and human-gated actions."""
     workflow_run_id = f"WF-{uuid.uuid4().hex[:10].upper()}"
     compiled = build_cybersentinel_graph(db)
 
@@ -86,6 +125,7 @@ def run_multi_agent_workflow(
         "workflow_run_id": workflow_run_id,
         "trigger_type": trigger_type,
         "payload": payload,
+        "actor_user_id": actor_user_id,
         "incident_id": incident.id if incident else None,
         "incident_code": incident.incident_code if incident else None,
         "security_event_id": security_event_id,
@@ -93,6 +133,7 @@ def run_multi_agent_workflow(
         "ml_result": ml_result or {},
         "agent_traces": [],
         "findings_buffer": [],
+        "evidence_items": [],
         "errors": [],
         "retry_counts": {},
     }
@@ -102,8 +143,11 @@ def run_multi_agent_workflow(
     inv = final_state.get("investigation_output") or {}
     ti = final_state.get("threat_intel_output") or {}
     resp = final_state.get("response_output") or {}
+    plan = final_state.get("investigation_plan") or {}
+    ver = final_state.get("verification_output") or {}
     traces = final_state.get("agent_traces") or []
     findings_buf = final_state.get("findings_buffer") or []
+    mitre_list = final_state.get("mitre_techniques") or inv.get("mitre_techniques", [])
 
     now = datetime.now(timezone.utc)
 
@@ -124,11 +168,13 @@ def run_multi_agent_workflow(
             severity=risk.get("severity", "medium"),
             status="investigating",
             risk_score=float(risk.get("risk_score", 50.0)),
-            confidence_score=float(risk.get("confidence", 0.75)),
+            confidence_score=float(risk.get("confidence", 0.65)),
             source_event_id=security_event_id,
             affected_asset_id=asset_id,
             ml_summary_json=ml_result or {},
             attack_sequence_json=inv.get("attack_sequence", []),
+            mitre_techniques_json=mitre_list,
+            risk_breakdown_json=risk.get("risk_breakdown", {}),
         )
         db.add(incident)
         db.flush()
@@ -138,6 +184,10 @@ def run_multi_agent_workflow(
         incident.confidence_score = float(risk.get("confidence", incident.confidence_score))
         if inv.get("attack_sequence"):
             incident.attack_sequence_json = inv["attack_sequence"]
+        if mitre_list:
+            incident.mitre_techniques_json = mitre_list
+        if risk.get("risk_breakdown"):
+            incident.risk_breakdown_json = risk["risk_breakdown"]
         db.flush()
 
     # Persist Agent Executions & Agent Findings
@@ -164,6 +214,29 @@ def run_multi_agent_workflow(
         db.flush()
         exec_by_agent[tr["agent_name"]] = ex
 
+    # Persist planned AgentTask rows showing autonomous planning & execution status
+    for pstep in plan.get("planned_steps", []):
+        ag_name = pstep["agent"]
+        ex = exec_by_agent.get(ag_name)
+        t_status = ex.status if ex else ("skipped" if ag_name == "response_agent" and not resp.get("recommended_actions") else "completed")
+        db.add(
+            AgentTask(
+                task_code=f"TSK-{workflow_run_id[-6:]}-{pstep['step']:02d}-{uuid.uuid4().hex[:4].upper()}",
+                workflow_run_id=workflow_run_id,
+                execution_id=ex.id if ex else None,
+                incident_id=incident.id if incident else None,
+                agent_name=ag_name,
+                task_type=pstep["task"][:60],
+                priority=1 if plan.get("priority") == "high" else 2,
+                status=t_status,
+                depends_on_json=pstep.get("depends_on", []),
+                input_payload_json={"trigger_type": trigger_type},
+                output_summary_json=ex.output_summary_json if ex else None,
+                started_at=now,
+                completed_at=now,
+            )
+        )
+
     for f in findings_buf:
         ex = exec_by_agent.get(f["agent_name"])
         if ex:
@@ -174,7 +247,11 @@ def run_multi_agent_workflow(
                     agent_name=f["agent_name"],
                     finding_type=f["finding_type"],
                     severity=f["severity"],
-                    confidence=float(f.get("confidence", 0.8)),
+                    confidence=float(f.get("confidence", 0.7)),
+                    confidence_category=f.get("confidence_category", "medium"),
+                    evidence_id=f.get("evidence_id"),
+                    verification_status=f.get("verification_status", "verified"),
+                    source_attribution=f.get("source_attribution", f["agent_name"]),
                     title=f["title"][:250],
                     summary=f["summary"],
                     evidence_json=f.get("evidence_json", {}),
@@ -200,7 +277,7 @@ def run_multi_agent_workflow(
                 )
             )
 
-    # Persist Investigation Timeline Logs
+    # Persist Investigation Timeline Logs & Scoped Investigation Memory
     if incident:
         for item in inv.get("timeline", []):
             db.add(
@@ -215,9 +292,24 @@ def run_multi_agent_workflow(
                 )
             )
 
+        if actor_user_id is not None:
+            det = final_state.get("detection_output") or {}
+            primary_ioc = (det.get("extracted_ips") or det.get("extracted_domains") or det.get("extracted_hashes") or [None])[0]
+            db.add(
+                InvestigationMemory(
+                    user_id=actor_user_id,
+                    scope="shared_soc" if risk.get("severity") in {"critical", "high"} else "private",
+                    incident_id=incident.id,
+                    indicator_value=primary_ioc,
+                    summary=risk.get("summary") or inv.get("summary") or incident.title,
+                    evidence_refs_json=final_state.get("evidence_items", [])[:8],
+                    expires_at=now + timedelta(days=int(settings.INVESTIGATION_MEMORY_RETENTION_DAYS)),
+                )
+            )
+
     # Persist Response Actions (always pending_approval!)
     created_actions: list[dict[str, Any]] = []
-    if incident:
+    if incident and resp.get("recommended_actions"):
         existing_act_count = db.query(ResponseAction).count()
         for offset, act in enumerate(resp.get("recommended_actions", []), start=1):
             code = f"ACT-{existing_act_count + offset:03d}"
@@ -270,8 +362,10 @@ def run_multi_agent_workflow(
             details_json={
                 "workflow_run_id": workflow_run_id,
                 "trigger_type": trigger_type,
+                "selected_agents": plan.get("selected_agents", []),
                 "agents_executed": len(traces),
                 "actions_queued": len(created_actions),
+                "confidence_category": risk.get("confidence_category", "medium"),
             },
         )
     )
@@ -279,6 +373,8 @@ def run_multi_agent_workflow(
 
     return {
         "workflow_run_id": workflow_run_id,
+        "investigation_plan": plan,
+        "verification_output": ver,
         "incident": {
             "id": incident.id,
             "incident_code": incident.incident_code,
@@ -287,6 +383,8 @@ def run_multi_agent_workflow(
             "status": incident.status,
             "risk_score": incident.risk_score,
             "confidence_score": incident.confidence_score,
+            "confidence_category": risk.get("confidence_category", "medium"),
+            "mitre_techniques": mitre_list,
         }
         if incident
         else None,
@@ -296,6 +394,7 @@ def run_multi_agent_workflow(
         "investigation_output": final_state.get("investigation_output"),
         "risk_output": final_state.get("risk_output"),
         "response_output": final_state.get("response_output"),
+        "evidence_items": final_state.get("evidence_items", []),
         "recommended_actions": created_actions,
         "agent_traces": traces,
         "errors": final_state.get("errors", []),

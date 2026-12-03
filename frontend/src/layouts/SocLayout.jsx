@@ -6,8 +6,10 @@ import {
   BarChart3,
   Bot,
   Cpu,
+  Database,
   FileSearch,
   FileWarning,
+  GitBranch,
   Globe,
   HardDrive,
   LayoutDashboard,
@@ -15,7 +17,9 @@ import {
   MailWarning,
   MessageSquareCode,
   Network,
+  Radar,
   ScrollText,
+  ServerCog,
   Settings,
   Shield,
   ShieldCheck,
@@ -50,6 +54,8 @@ const NAV_GROUPS = [
     label: 'Investigation & Response',
     items: [
       { to: '/investigations', label: 'Investigation Workspace', icon: FileSearch },
+      { to: '/attack-chain', label: 'Attack Chain & IOC Graph', icon: GitBranch },
+      { to: '/hunting', label: 'Threat Hunting & Vulns', icon: Radar },
       { to: '/responses', label: 'Incident Response Center', icon: ShieldCheck },
       { to: '/network', label: 'Network Security Map', icon: Network },
     ],
@@ -57,6 +63,8 @@ const NAV_GROUPS = [
   {
     label: 'Platform & Governance',
     items: [
+      { to: '/datasets-models', label: 'Datasets & ML Registry', icon: Database },
+      { to: '/providers', label: 'Provider Health & Feeds', icon: ServerCog },
       { to: '/analytics', label: 'Analytics & Reports', icon: BarChart3 },
       { to: '/assets', label: 'Asset Protection Center', icon: HardDrive },
       { to: '/audit', label: 'Audit & Activity Logs', icon: ScrollText },
@@ -67,23 +75,18 @@ const NAV_GROUPS = [
 
 export default function SocLayout() {
   const { user, logout } = useAuth()
-  const { connected } = useSocSocket()
+  const { connected, connectionMode, lastEvent, pollTick } = useSocSocket()
   const navigate = useNavigate()
   const [pendingCount, setPendingCount] = useState(0)
   const [drawerOpen, setDrawerOpen] = useState(false)
   const [quickInc, setQuickInc] = useState('')
 
   useEffect(() => {
-    const fetchPending = () => {
-      api
-        .get('/api/responses/pending')
-        .then((res) => setPendingCount((res.data.responses || []).length))
-        .catch(() => {})
-    }
-    fetchPending()
-    const timer = setInterval(fetchPending, 15000)
-    return () => clearInterval(timer)
-  }, [])
+    api
+      .get('/api/responses/pending')
+      .then((res) => setPendingCount((res.data.responses || []).length))
+      .catch(() => {})
+  }, [lastEvent, pollTick])
 
   const handleQuickJump = (e) => {
     e.preventDefault()
@@ -162,9 +165,16 @@ export default function SocLayout() {
         {/* Compact Top Command Bar */}
         <header className="h-12 bg-[#0A1220] border-b border-[#1B2D47] px-4 flex items-center justify-between gap-4 shrink-0">
           <div className="flex items-center gap-3">
-            <span className="inline-flex items-center gap-1.5 px-2 py-0.5 text-[10px] font-mono uppercase border border-[#10B981]/40 bg-[#10B981]/10 text-[#34D399] rounded-[2px]">
+            <span
+              className={`inline-flex items-center gap-1.5 px-2 py-0.5 text-[10px] font-mono uppercase border rounded-[2px] ${
+                connected
+                  ? 'border-[#10B981]/40 bg-[#10B981]/10 text-[#34D399]'
+                  : 'border-[#F59E0B]/40 bg-[#F59E0B]/10 text-[#FBBF24]'
+              }`}
+              title={`Realtime Channel: ${connectionMode}`}
+            >
               <Activity className="w-3 h-3" />
-              {connected ? 'WS LIVE' : 'SYNC READY'}
+              {connected ? 'WS LIVE' : 'POLLING SYNC'}
             </span>
             <span className="px-2 py-0.5 text-[10px] font-mono uppercase border border-[#F59E0B]/40 bg-[#F59E0B]/10 text-[#FBBF24] rounded-[2px]">
               DEMO MODE ACTIVE

@@ -2,6 +2,7 @@ from typing import Optional
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session, joinedload
+from app.core.websocket import ws_manager
 from app.database.session import get_db
 from app.models import NetworkConnection, NetworkNode, SecurityEvent, User
 from app.security.auth import get_current_user, record_audit_log, require_roles
@@ -114,6 +115,7 @@ def list_alerts(
                 "id": r.id,
                 "event_code": r.event_code,
                 "category": r.event_type,
+                "source_origin": r.source_origin,
                 "severity": r.severity,
                 "status": r.status,
                 "title": r.title,
@@ -131,7 +133,7 @@ def list_alerts(
 
 
 @router.patch("/api/alerts/{alert_id}/status")
-def update_alert_status(
+async def update_alert_status(
     alert_id: int,
     req: AlertStatusUpdate,
     current_user: User = Depends(require_roles("admin", "analyst")),
@@ -150,5 +152,9 @@ def update_alert_status(
         resource_id=ev.event_code,
         user=current_user,
         details={"status": req.status},
+    )
+    await ws_manager.broadcast(
+        "alert_updated",
+        {"id": ev.id, "event_code": ev.event_code, "status": ev.status},
     )
     return {"id": ev.id, "event_code": ev.event_code, "status": ev.status}

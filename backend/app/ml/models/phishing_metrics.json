@@ -1,34 +1,86 @@
 {
   "model_name": "phishing_random_forest",
   "algorithm": "RandomForestClassifier",
-  "dataset_rows": 1200,
-  "train_rows": 900,
-  "test_rows": 300,
-  "accuracy": 0.9967,
-  "precision": 1.0,
-  "recall": 0.9933,
-  "f1_score": 0.9967,
+  "version": "2.0.0",
+  "dataset_rows": 1599,
+  "train_rows": 1199,
+  "test_rows": 400,
+  "accuracy": 0.9175,
+  "precision": 0.8896,
+  "recall": 0.9062,
+  "f1_score": 0.8978,
+  "roc_auc": 0.9779,
+  "pr_auc": 0.966,
+  "false_positive_rate": 0.075,
+  "false_negative_rate": 0.0938,
+  "brier_score": 0.059,
   "confusion_matrix": [
     [
-      150,
-      0
+      222,
+      18
     ],
     [
-      1,
-      149
+      15,
+      145
     ]
   ],
+  "per_class_metrics": {
+    "0": {
+      "precision": 0.9367,
+      "recall": 0.925,
+      "f1_score": 0.9308,
+      "support": 240
+    },
+    "1": {
+      "precision": 0.8896,
+      "recall": 0.9062,
+      "f1_score": 0.8978,
+      "support": 160
+    }
+  },
+  "cv_scores": {
+    "cv_folds": 5,
+    "f1_mean": 0.9387,
+    "f1_std": 0.0136,
+    "fold_scores": [
+      0.9381,
+      0.9637,
+      0.9231,
+      0.9312,
+      0.9375
+    ]
+  },
+  "algorithm_comparison": {
+    "RandomForestClassifier": {
+      "f1_score": 0.8978,
+      "roc_auc": 0.9779,
+      "precision": 0.8896,
+      "recall": 0.9062
+    },
+    "GradientBoostingClassifier": {
+      "f1_score": 0.9125,
+      "roc_auc": 0.9823,
+      "precision": 0.9125,
+      "recall": 0.9125
+    },
+    "LogisticRegression": {
+      "f1_score": 0.9108,
+      "roc_auc": 0.9823,
+      "precision": 0.897,
+      "recall": 0.925
+    }
+  },
   "feature_importances": {
-    "url_special_char_count": 0.2055,
-    "suspicious_keyword_freq": 0.1694,
-    "sender_domain_mismatch": 0.1677,
-    "url_length": 0.1646,
-    "exclamation_count": 0.1177,
-    "url_count": 0.0574,
-    "has_https": 0.0507,
-    "num_subdomains": 0.0315,
-    "domain_has_digits": 0.0267,
-    "has_ip_in_url": 0.0087
+    "sender_domain_mismatch": 0.1934,
+    "url_special_char_count": 0.1917,
+    "url_count": 0.147,
+    "suspicious_keyword_freq": 0.1325,
+    "url_length": 0.1039,
+    "exclamation_count": 0.0733,
+    "domain_has_digits": 0.0668,
+    "num_subdomains": 0.0446,
+    "has_https": 0.027,
+    "has_ip_in_url": 0.0199
   },
   "features": [
     "url_length",

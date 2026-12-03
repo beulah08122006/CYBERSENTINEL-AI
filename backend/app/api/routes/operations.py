@@ -1,10 +1,13 @@
+import json
 from collections import defaultdict
 from datetime import datetime, timedelta, timezone
 from typing import Any, Optional
 from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import FileResponse, PlainTextResponse
 from pydantic import BaseModel, Field
+from sqlalchemy import text
 from sqlalchemy.orm import Session, joinedload
+from app.chatbot.evaluator import get_eval_results_path, run_chatbot_accuracy_evaluation
 from app.core.config import get_settings
 from app.database.session import get_db
 from app.ml.services.ml_engine import ml_engine
@@ -301,18 +304,27 @@ def get_admin_health(
     db: Session = Depends(get_db),
 ):
     gemini_configured = bool((settings.GEMINI_API_KEY or "").strip())
+    db_ok = False
+    counts = {"users": 0, "incidents": 0, "events": 0}
+    try:
+        db.execute(text("SELECT 1"))
+        db_ok = True
+        counts = {
+            "users": db.query(User).count(),
+            "incidents": db.query(Incident).count(),
+            "events": db.query(SecurityEvent).count(),
+        }
+    except Exception:
+        db_ok = False
+
     return {
-        "backend": "healthy",
-        "database": "mysql_connected",
+        "backend": "healthy" if db_ok else "degraded",
+        "database": "connected" if db_ok else "unavailable",
         "demo_mode": settings.DEMO_MODE,
         "gemini_configured": gemini_configured,
         "gemini_model": settings.GEMINI_MODEL,
         "ml_models": ml_engine.get_models_status(),
-        "counts": {
-            "users": db.query(User).count(),
-            "incidents": db.query(Incident).count(),
-            "events": db.query(SecurityEvent).count(),
-        },
+        "counts": counts,
     }
 
 
@@ -448,3 +460,31 @@ def update_user_role_or_status(
         details=req.model_dump(exclude_none=True),
     )
     return {"id": u.id, "username": u.username, "is_active": u.is_active}
+
+
+@router.get("/api/admin/evaluations")
+def get_chatbot_evaluations(
+    current_user: User = Depends(require_roles("admin", "analyst")),
+):
+    path = get_eval_results_path()
+    if not path.exists():
+        return {"available": False, "message": "No evaluation benchmark run persisted yet."}
+    return {"available": True, **json.loads(path.read_text(encoding="utf-8"))}
+
+
+@router.post("/api/admin/evaluations/run")
+def trigger_chatbot_evaluation(
+    current_user: User = Depends(require_roles("admin", "analyst")),
+    db: Session = Depends(get_db),
+):
+    res = run_chatbot_accuracy_evaluation(db, user=current_user)
+    record_audit_log(
+        db,
+        category="config",
+        action="chatbot_evaluation_executed",
+        resource_type="evaluation",
+        resource_id="20-case-benchmark",
+        user=current_user,
+        details={"intent_accuracy": res["intent_accuracy"], "hallucination_rate": res["hallucination_rate"]},
+    )
+    return {"available": True, **res}

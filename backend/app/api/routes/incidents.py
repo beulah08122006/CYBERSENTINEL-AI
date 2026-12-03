@@ -156,10 +156,14 @@ def get_incident_detail(
         "findings": [
             {
                 "id": f.id,
+                "evidence_id": f.evidence_id,
                 "agent_name": f.agent_name,
                 "finding_type": f.finding_type,
                 "severity": f.severity,
                 "confidence": f.confidence,
+                "confidence_category": f.confidence_category,
+                "verification_status": f.verification_status,
+                "source_attribution": f.source_attribution,
                 "title": f.title,
                 "summary": f.summary,
                 "evidence": f.evidence_json,
